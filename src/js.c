@@ -1,144 +1,119 @@
 #include "js.h"
-#include <stdlib.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include "cJSON.h"
+#include <ctype.h>
+#include <curl/curl.h>
 
-/* pm.* bindings implemented here */
-static duk_ret_t js_pm_env_get(duk_context *ctx) {
-    /* we'll make the environment accessor call into C via a pointer set on the global stash */
-    duk_push_global_stash(ctx);
-    duk_get_prop_string(ctx, -1, "env_map_ptr");
-    const char *(*get_fn)(const char *) = NULL;
-    if (duk_is_pointer(ctx, -1)) {
-        get_fn = (const char *(*)(const char *))duk_get_pointer(ctx, -1);
+// Simple environment store (can be replaced with a better structure)
+typedef struct env_kv {
+    char *key;
+    char *value;
+    struct env_kv *next;
+} env_kv_t;
+static env_kv_t *env_head = NULL;
+
+const char *env_get(const char *key) {
+    env_kv_t *cur = env_head;
+    while (cur) {
+        if (strcmp(cur->key, key) == 0) return cur->value;
+        cur = cur->next;
     }
-    duk_pop_2(ctx);
-    const char *k = duk_require_string(ctx, 0);
-    if (get_fn) {
-        const char *v = get_fn(k);
-        if (v) duk_push_string(ctx, v);
-        else duk_push_undefined(ctx);
-    } else duk_push_undefined(ctx);
-    return 1;
-}
-static duk_ret_t js_pm_env_set(duk_context *ctx) {
-    duk_push_global_stash(ctx);
-    void (*set_fn)(const char *, const char *) = NULL;
-    duk_get_prop_string(ctx, -1, "env_set_ptr");
-    if (duk_is_pointer(ctx, -1)) set_fn = (void (*)(const char *, const char *))duk_get_pointer(ctx, -1);
-    duk_pop_2(ctx);
-    const char *k = duk_require_string(ctx, 0);
-    const char *v = duk_require_string(ctx, 1);
-    if (set_fn) set_fn(k, v);
-    return 0;
+    return NULL;
 }
 
-/* pm.test(name, fn) implementation: call fn(); if it throws, create fail result by throwing back via stash */
-static duk_ret_t js_pm_test(duk_context *ctx) {
-    const char *name = duk_require_string(ctx, 0);
-    if (!duk_is_function(ctx, 1)) {
-        /* record failure by pushing onto stash.tests array */
-        duk_push_global_stash(ctx);
-        duk_get_prop_string(ctx, -1, "tests");
-        if (!duk_is_array(ctx, -1)) { duk_pop(ctx); duk_push_array(ctx); duk_dup_top(ctx); duk_put_prop_string(ctx, -2, "tests"); }
-        /* create result object and push */
-        duk_push_object(ctx);
-        duk_push_string(ctx, name); duk_put_prop_string(ctx, -2, "name");
-        duk_push_boolean(ctx, 0); duk_put_prop_string(ctx, -2, "passed");
-        duk_push_string(ctx, "test callback not a function"); duk_put_prop_string(ctx, -2, "message");
-        duk_put_prop_index(ctx, -2, duk_get_length(ctx, -2)); /* tests.push(obj) */
-        duk_pop_2(ctx);
-        return 0;
+void env_set(const char *key, const char *value) {
+    env_kv_t *cur = env_head;
+    while (cur) {
+        if (strcmp(cur->key, key) == 0) {
+            free(cur->value);
+            cur->value = strdup(value);
+            return;
+        }
+        cur = cur->next;
     }
-    duk_dup(ctx, 1);
-    if (duk_pcall(ctx, 0) != 0) {
-        const char *err = duk_safe_to_string(ctx, -1);
-        duk_push_global_stash(ctx);
-        duk_get_prop_string(ctx, -1, "tests");
-        if (!duk_is_array(ctx, -1)) { duk_pop(ctx); duk_push_array(ctx); duk_dup_top(ctx); duk_put_prop_string(ctx, -2, "tests"); }
-        duk_push_object(ctx);
-        duk_push_string(ctx, name); duk_put_prop_string(ctx, -2, "name");
-        duk_push_boolean(ctx, 0); duk_put_prop_string(ctx, -2, "passed");
-        duk_push_string(ctx, err); duk_put_prop_string(ctx, -2, "message");
-        duk_put_prop_index(ctx, -2, duk_get_length(ctx, -2));
-        duk_pop_2(ctx);
-        duk_pop(ctx);
-        return 0;
+    env_kv_t *new_kv = malloc(sizeof(env_kv_t));
+    new_kv->key = strdup(key);
+    new_kv->value = strdup(value);
+    new_kv->next = env_head;
+    env_head = new_kv;
+}
+
+void env_free_all() {
+    env_kv_t *cur = env_head;
+    while (cur) {
+        env_kv_t *next = cur->next;
+        free(cur->key);
+        free(cur->value);
+        free(cur);
+        cur = next;
     }
-    /* success: record pass */
-    duk_push_global_stash(ctx);
-    duk_get_prop_string(ctx, -1, "tests");
-    if (!duk_is_array(ctx, -1)) { duk_pop(ctx); duk_push_array(ctx); duk_dup_top(ctx); duk_put_prop_string(ctx, -2, "tests"); }
-    duk_push_object(ctx);
-    duk_push_string(ctx, name); duk_put_prop_string(ctx, -2, "name");
-    duk_push_boolean(ctx, 1); duk_put_prop_string(ctx, -2, "passed");
-    duk_put_prop_index(ctx, -2, duk_get_length(ctx, -2));
-    duk_pop_2(ctx);
-    duk_pop(ctx);
-    return 0;
+    env_head = NULL;
 }
 
-duk_context* js_create_context() {
-    duk_context *ctx = duk_create_heap_default();
-    if (!ctx) return NULL;
-
-    /* create pm object and environment hooks */
-    duk_push_global_object(ctx);
-    duk_push_object(ctx); // pm
-
-    /* environment object */
-    duk_push_object(ctx);
-    duk_push_c_function(ctx, js_pm_env_get, 1); duk_put_prop_string(ctx, -2, "get");
-    duk_push_c_function(ctx, js_pm_env_set, 2); duk_put_prop_string(ctx, -2, "set");
-    duk_put_prop_string(ctx, -2, "environment");
-
-    /* test */
-    duk_push_c_function(ctx, js_pm_test, 2); duk_put_prop_string(ctx, -2, "test");
-
-    duk_put_prop_string(ctx, -2, "pm");
-    duk_pop(ctx);
-
-    /* stash tests array pointer for results */
-    duk_push_global_stash(ctx);
-    duk_push_array(ctx);
-    duk_put_prop_string(ctx, -2, "tests");
-    duk_pop(ctx);
-
-    return ctx;
-}
-
-void js_free_context(duk_context *ctx) {
-    if (ctx) duk_destroy_heap(ctx);
-}
-
-int js_run_script(duk_context *ctx, const char *code, char **err_out) {
-    if (!code || !ctx) return 0;
-    if (duk_peval_string(ctx, code) != 0) {
-        const char *e = duk_safe_to_string(ctx, -1);
-        if (err_out) *err_out = strdup(e);
-        duk_pop(ctx);
-        return 1;
+char *interpolate(const char *input) {
+    // Simple implementation: replace {{key}} with env value
+    size_t cap = strlen(input) + 1;
+    char *out = malloc(cap);
+    size_t o = 0;
+    for (size_t i = 0; input[i]; ) {
+        if (input[i] == '{' && input[i+1] == '{') {
+            size_t j = i+2;
+            while (input[j] && !(input[j] == '}' && input[j+1] == '}')) j++;
+            if (!input[j]) break;
+            char *key = strndup(input+i+2, j-i-2);
+            // trim
+            char *s = key; while (*s && isspace((unsigned char)*s)) s++;
+            char *e = key + strlen(key)-1; while (e > s && isspace((unsigned char)*e)) *e-- = 0;
+            const char *val = env_get(s);
+            if (!val) val = "";
+            size_t vlen = strlen(val);
+            if (o + vlen + 1 > cap) { cap = (o + vlen + 1) * 2; out = realloc(out, cap); }
+            memcpy(out + o, val, vlen); o += vlen;
+            free(key);
+            i = j + 2;
+        } else {
+            if (o + 2 > cap) { cap *= 2; out = realloc(out, cap); }
+            out[o++] = input[i++];
+        }
     }
-    duk_pop(ctx);
-    return 0;
+    out[o] = 0;
+    return out;
 }
 
-void js_set_response(duk_context *ctx, long status, const char *body) {
-    if (!ctx) return;
-    duk_push_global_stash(ctx);
-    /* ensure pm exists */
-    duk_push_global_object(ctx);
-    duk_get_prop_string(ctx, -1, "pm");
-    if (!duk_is_object(ctx, -1)) {
-        duk_pop(ctx); duk_push_object(ctx); duk_put_prop_string(ctx, -2, "pm");
-        duk_get_prop_string(ctx, -1, "pm");
-    }
-    duk_pop(ctx); // pop global
-    /* build response object on stack */
-    duk_push_object(ctx);
-    duk_push_int(ctx, (int)status); duk_put_prop_string(ctx, -2, "status");
-    duk_push_string(ctx, body ? body : ""); duk_put_prop_string(ctx, -2, "body");
-    /* attach to pm.response */
-    duk_put_prop_string(ctx, -2, "response");
-    duk_pop(ctx); // pop stash
+char *read_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *buf = malloc(sz+1);
+    if (fread(buf, 1, sz, f) != sz) { fclose(f); free(buf); return NULL; }
+    buf[sz] = 0;
+    fclose(f);
+    return buf;
+}
+// Modular API implementations
+void env_load_file(const char *path) {
+    // Stub: just a no-op for now
+}
+
+// Missing JS helper stubs
+void setup_pm(duk_context *ctx) {
+    // Stub: no-op
+}
+
+char *prepare_url(CURL *ch, const char *url_raw) {
+    // Stub: just return a copy of url_raw
+    return url_raw ? strdup(url_raw) : strdup("");
+}
+
+void set_pm_response(duk_context *ctx, long status, const char *body) {
+    // Stub: no-op
+}
+
+char *preprocess_js(const char *js) {
+    // Stub: just return a copy
+    return js ? strdup(js) : strdup("");
 }

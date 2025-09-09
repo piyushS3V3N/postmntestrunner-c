@@ -1,7 +1,7 @@
 CC=gcc
 CFLAGS=-O2 -Wall -I./src
 LDFLAGS=-lm -lpthread -lcurl
-SRC=src/main.c src/cJSON.c src/duktape.c src/sqlite3.c
+SRC=src/main.c src/cJSON.c src/duktape.c src/sqlite3.c src/js.c src/db.c src/task.c
 OUT=build/pmrunner
 
 QUERY_SRC=src/query_tool.c src/sqlite3.c
